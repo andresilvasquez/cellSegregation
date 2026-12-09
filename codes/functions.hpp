@@ -13,6 +13,7 @@
 #include <fftw3.h>
 #include <filesystem>
 #include <system_error>
+#include <stdexcept>
 
 // Complex number alias
 using Complex = std::complex<double>;
@@ -65,14 +66,12 @@ struct Grid2D {
 // FIELDS STRUCTURE (CONTINUOUS 1D MEMORY BUFFERS)
 // ============================================================
 struct Fields2D {
-    // Real space densities (size N*N)
-    std::vector<double> rho_g;
-    std::vector<double> rho_gp;
+    // Real space densities
+    std::vector<double> rho_G;
     std::vector<double> rho_r;
 
-    // Fourier space transforms (size N*N)
-    std::vector<Complex> g_hat;
-    std::vector<Complex> gp_hat;
+    // Fourier space transforms
+    std::vector<Complex> G_hat;
     std::vector<Complex> r_hat;
 };
 
@@ -146,58 +145,70 @@ inline void ifft2(const std::vector<Complex>& in, std::vector<Complex>& out, con
 // ============================================================
 // 2. INITIALIZATION OF DENSITY FIELDS (SUPPORTS ZERO FRACTIONS)
 // ============================================================
-inline Fields2D initialize_fields(double phi_green, double phi_red, const Grid2D& grid, double amplitude_ratio = 0.0) {
+inline Fields2D initialize_fields(double phi_green, double phi_red, const Grid2D& grid, double amplitude_ratio = 0.01)
+{
     int N = grid.N;
     int total_cells = N * N;
 
     Fields2D fields;
-    fields.rho_g.assign(total_cells, 0.0);
-    fields.rho_gp.assign(total_cells, 0.0);
+
+    fields.rho_G.assign(total_cells, 0.0);
     fields.rho_r.assign(total_cells, 0.0);
-    fields.g_hat.resize(total_cells);
-    fields.gp_hat.resize(total_cells);
+
+    fields.G_hat.resize(total_cells);
     fields.r_hat.resize(total_cells);
 
     SimParams params;
-    double rho0_g = phi_green / params.cell_area;
+
+    double rho0_G = phi_green / params.cell_area;
     double rho0_r = phi_red / params.cell_area;
 
-    std::mt19937 gen(42); // Fixed random seed for reproducibility
+    std::mt19937 gen(42);
 
     // Auxiliary initialization function
     auto initialize_species = [&](std::vector<double>& rho, double rho0) {
-        std::normal_distribution<double> dist(0.0, amplitude_ratio * rho0);
+
+        std::normal_distribution<double> dist(
+            0.0,
+            amplitude_ratio * rho0
+        );
+
         double sum_noise = 0.0;
+
         for (int i = 0; i < total_cells; ++i) {
             double noise = dist(gen);
             rho[i] = noise;
             sum_noise += noise;
         }
+
         double mean_noise = sum_noise / total_cells;
+
         for (int i = 0; i < total_cells; ++i) {
-            rho[i] = rho0 + (rho[i] - mean_noise);
+            rho[i] = rho0 + (rho[i] - mean_noise); // mean zero noise
         }
     };
 
-    // Initialize species
+    // Initialize green total density
     if (phi_green > 0.0) {
-        initialize_species(fields.rho_g, rho0_g);
+        initialize_species(fields.rho_G, rho0_G);
     }
 
+    // Initialize red density
     if (phi_red > 0.0) {
         initialize_species(fields.rho_r, rho0_r);
     }
 
-    // Convert initial real space configurations to complex Fourier space
+    // Convert initial real-space fields to Fourier space
     std::vector<Complex> temp_in(total_cells);
 
-    for (int i = 0; i < total_cells; ++i) temp_in[i] = fields.rho_g[i];
-    fft2(temp_in, fields.g_hat, grid);
+    for (int i = 0; i < total_cells; ++i)
+        temp_in[i] = fields.rho_G[i];
 
-    for (int i = 0; i < total_cells; ++i) temp_in[i] = fields.rho_gp[i];
-    fft2(temp_in, fields.gp_hat, grid);
+    fft2(temp_in, fields.G_hat, grid);
 
-    for (int i = 0; i < total_cells; ++i) temp_in[i] = fields.rho_r[i];
+    for (int i = 0; i < total_cells; ++i)
+        temp_in[i] = fields.rho_r[i];
+
     fft2(temp_in, fields.r_hat, grid);
 
     return fields;
@@ -207,139 +218,212 @@ inline Fields2D initialize_fields(double phi_green, double phi_red, const Grid2D
 // ============================================================
 // 3. RIGHT-HAND SIDE COMPUTATION (SPATIAL DERIVATIVES)
 // ============================================================
-inline void compute_rhs(const std::vector<Complex>& g_hat,
-                        const std::vector<Complex>& gp_hat,
-                        const std::vector<Complex>& r_hat,
-                        std::vector<Complex>& dg_hat,
-                        std::vector<Complex>& dgp_hat,
-                        std::vector<Complex>& dr_hat,
-                        const Grid2D& grid, const SimParams& p)
-{
-    int total_cells = grid.N * grid.N;
+inline void compute_rhs(
+    const std::vector<Complex>& G_hat,
+    const std::vector<Complex>& r_hat,
+    std::vector<Complex>& dG_hat,
+    std::vector<Complex>& dr_hat,
+    const Grid2D& grid,
+    const SimParams& p
+) {
+    int N = grid.N;
+    int total_cells = N * N;
+
+    // A. INVERSE FFT: DENSITIES IN REAL SPACE
     std::vector<Complex> temp_c(total_cells);
+    std::vector<double> G(total_cells);
+    std::vector<double> r(total_cells);
 
-    // A. Inverse FFT: densities in real space
-    std::vector<double> rg(total_cells), rgp(total_cells), rr(total_cells);
-    ifft2(g_hat, temp_c, grid);
+    ifft2(G_hat, temp_c, grid);
+
     for (int i = 0; i < total_cells; ++i)
-        rg[i] = std::max(temp_c[i].real(), 0.0);
-    ifft2(gp_hat, temp_c, grid);
-    for (int i = 0; i < total_cells; ++i)
-        rgp[i] = std::max(temp_c[i].real(), 0.0);
+        G[i] = std::max(temp_c[i].real(), 0.0);
+
     ifft2(r_hat, temp_c, grid);
+
     for (int i = 0; i < total_cells; ++i)
-        rr[i] = std::max(temp_c[i].real(), 0.0);
+        r[i] = std::max(temp_c[i].real(), 0.0);
 
-    // B. Fourier-space Laplacians of rho_g and rho_gp
-    std::vector<Complex> lap_g_hat(total_cells), lap_gp_hat(total_cells);
-    for (int i = 0; i < total_cells; ++i) {
-        lap_g_hat[i]  = -grid.K2[i] * g_hat[i];
-        lap_gp_hat[i] = -grid.K2[i] * gp_hat[i];
+    // B. SPECTRAL DERIVATIVES
+    std::vector<Complex> grad_Gx_hat(total_cells);
+    std::vector<Complex> grad_Gy_hat(total_cells);
+
+    std::vector<Complex> grad_lapGx_hat(total_cells);
+    std::vector<Complex> grad_lapGy_hat(total_cells);
+
+    std::vector<Complex> grad_rx_hat(total_cells);
+    std::vector<Complex> grad_ry_hat(total_cells);
+
+    #pragma omp parallel for
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+
+            int index = idx(i, j, N);
+
+            double kx = grid.kx[j];
+            double ky = grid.ky[i];
+            double k2 = grid.K2[index];
+
+            // Gradient of G
+            grad_Gx_hat[index] = Complex(0.0, kx) * G_hat[index];
+            grad_Gy_hat[index] = Complex(0.0, ky) * G_hat[index];
+
+            // Gradient of Laplacian(G)
+            grad_lapGx_hat[index] =
+                Complex(0.0, kx) * (-k2 * G_hat[index]);
+
+            grad_lapGy_hat[index] =
+                Complex(0.0, ky) * (-k2 * G_hat[index]);
+
+            // Gradient of red density
+            grad_rx_hat[index] = Complex(0.0, kx) * r_hat[index];
+            grad_ry_hat[index] = Complex(0.0, ky) * r_hat[index];
+        }
     }
-    // Inverse FFT: Laplacians in real space
-    std::vector<Complex> lap_g_real(total_cells), lap_gp_real(total_cells);
-    ifft2(lap_g_hat, lap_g_real, grid);
-    ifft2(lap_gp_hat, lap_gp_real, grid);
 
-    // C. Construct local terms in real space
-    std::vector<double> A_g(total_cells), A_gp(total_cells);
-    std::vector<double> delta_0(total_cells);
-    std::vector<double> J_rxn(total_cells);
+    // C. INVERSE FFT: GRADIENTS IN REAL SPACE
+    std::vector<double> grad_Gx(total_cells);
+    std::vector<double> grad_Gy(total_cells);
+
+    std::vector<double> grad_lapGx(total_cells);
+    std::vector<double> grad_lapGy(total_cells);
+
+    std::vector<double> grad_rx(total_cells);
+    std::vector<double> grad_ry(total_cells);
+
+    auto inverse_to_real = [&](const std::vector<Complex>& input,
+                               std::vector<double>& output) {
+
+        ifft2(input, temp_c, grid);
+
+        for (int i = 0; i < total_cells; ++i)
+            output[i] = temp_c[i].real();
+    };
+
+    inverse_to_real(grad_Gx_hat, grad_Gx);
+    inverse_to_real(grad_Gy_hat, grad_Gy);
+
+    inverse_to_real(grad_lapGx_hat, grad_lapGx);
+    inverse_to_real(grad_lapGy_hat, grad_lapGy);
+
+    inverse_to_real(grad_rx_hat, grad_rx);
+    inverse_to_real(grad_ry_hat, grad_ry);
+
+    // D. CALCULATE SPATIALLY DEPENDENT COEFFICIENTS
+    std::vector<double> D_G(total_cells);
+    std::vector<double> kappa_G(total_cells);
+    std::vector<double> A(total_cells);
+
+    #pragma omp parallel for
     for (int i = 0; i < total_cells; ++i) {
-        // rho_r^beta
-        double rr_beta = std::pow(rr[i], p.beta);
+
+        double r_beta = std::pow(r[i], p.beta);
+        double r_beta_minus_1 = std::pow(r[i], p.beta - 1.0);
+
+        // alpha + gamma * rho_r^beta
+        double denominator = p.alpha + p.gamma * r_beta;
+
         // Delta_0
-        delta_0[i] = p.D_R * p.D_R_plus + p.D_R * p.alpha + p.D_R_plus * p.gamma * rr_beta;
-        // Reaction term
-        J_rxn[i] = p.gamma * rr_beta * rg[i] - p.alpha * rgp[i];
-        // A_g
-        A_g[i] = (p.D_R_plus + p.alpha) * rg[i] + p.alpha * rgp[i] - p.D_T * lap_g_real[i].real();
-        // A_gp
-        A_gp[i] = p.D_R_plus * rgp[i] - p.D_T * lap_gp_real[i].real() + p.gamma * rr_beta * (rg[i] + rgp[i]);
+        double delta_0 = p.D_R * p.D_R_plus + p.D_R * p.alpha + p.D_R_plus * p.gamma * r_beta;
+
+        if (denominator <= 0.0 || delta_0 <= 0.0) {
+            throw std::runtime_error(
+                "Non-positive denominator in green transport coefficients."
+            );
+        }
+
+        // D_G
+        D_G[i] = p.D_T + (p.v * p.v / (2.0 * delta_0)) * ( (p.D_R_plus * p.alpha + p.D_R * p.gamma * r_beta) / denominator + denominator );
+
+        // kappa_G
+        kappa_G[i] = (p.v * p.v * p.D_T) / (2.0 * delta_0);
+
+        // A
+        A[i] = ((p.D_R - p.D_R_plus) * p.alpha * p.beta * p.gamma * G[i] * r_beta_minus_1) / (denominator * denominator);
     }
 
-    // D. Fourier-space contributions from the polarization terms
-    std::vector<Complex> Q_g_hat(total_cells), Q_gp_hat(total_cells);
-    if (p.D_R_plus == 0.0) {
-        // SPECIAL CASE:
-        // Delta_0 = D_R * alpha (spatially constant).
-        // Therefore:
-        // FFT[(1/Delta_0) * Laplacian(A)]
-        // = (-k^2 / Delta_0) * FFT[A]
-        std::vector<Complex> A_g_hat(total_cells), A_gp_hat(total_cells);
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = A_g[i];
-        fft2(temp_c, A_g_hat, grid);
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = A_gp[i];
-        fft2(temp_c, A_gp_hat, grid);
-        double delta_constant = p.D_R * p.alpha;
-        for (int i = 0; i < total_cells; ++i) {
-            double k2 = grid.K2[i];
-            Q_g_hat[i]  = -k2 * A_g_hat[i] / delta_constant;
-            Q_gp_hat[i] = -k2 * A_gp_hat[i] / delta_constant;
-        }
-    } else {
-        // GENERAL CASE:
-        // Delta_0 depends on rho_r(x).
-        // We must apply the Laplacian first, then divide in real space.
-        std::vector<Complex> A_g_hat(total_cells), A_gp_hat(total_cells);
-        std::vector<Complex> lap_A_g_hat(total_cells), lap_A_gp_hat(total_cells);
-        std::vector<Complex> lap_A_g_real(total_cells), lap_A_gp_real(total_cells);
-        // Forward FFT of A_g and A_gp
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = A_g[i];
-        fft2(temp_c, A_g_hat, grid);
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = A_gp[i];
-        fft2(temp_c, A_gp_hat, grid);
-        // Apply Laplacian in Fourier space
-        for (int i = 0; i < total_cells; ++i) {
-            double k2 = grid.K2[i];
-            lap_A_g_hat[i]  = -k2 * A_g_hat[i];
-            lap_A_gp_hat[i] = -k2 * A_gp_hat[i];
-        }
-        // Inverse FFT: Laplacians in real space
-        ifft2(lap_A_g_hat, lap_A_g_real, grid);
-        ifft2(lap_A_gp_hat, lap_A_gp_real, grid);
-        // Divide pointwise by Delta_0 in real space
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = lap_A_g_real[i].real() / delta_0[i];
-        // Forward FFT of the divided result
-        fft2(temp_c, Q_g_hat, grid);
-        for (int i = 0; i < total_cells; ++i)
-            temp_c[i] = lap_A_gp_real[i].real() / delta_0[i];
-        fft2(temp_c, Q_gp_hat, grid);
-    }
+    // E. CONSTRUCT GREEN FLUX IN REAL SPACE
+    std::vector<double> flux_Gx(total_cells);
+    std::vector<double> flux_Gy(total_cells);
 
-    // E. Fourier transform of reaction term
-    std::vector<Complex> J_rxn_hat(total_cells);
-    for (int i = 0; i < total_cells; ++i)
-        temp_c[i] = J_rxn[i];
-    fft2(temp_c, J_rxn_hat, grid);
-
-
-    // F. Assemble Fourier-space time derivatives
-    double D_r = p.D_T + (p.v * p.v) / (2.0 * p.D_R);
-    double kappa_r = (p.v * p.v * p.D_T) / (2.0 * p.D_R);
+    #pragma omp parallel for
     for (int i = 0; i < total_cells; ++i) {
+
+        // F_G = D_G * grad(G)
+        //       - kappa_G * grad(laplacian(G))
+        //       + A * grad(r)
+
+        flux_Gx[i] =
+            D_G[i] * grad_Gx[i]
+            - kappa_G[i] * grad_lapGx[i]
+            + A[i] * grad_rx[i];
+
+        flux_Gy[i] =
+            D_G[i] * grad_Gy[i]
+            - kappa_G[i] * grad_lapGy[i]
+            + A[i] * grad_ry[i];
+    }
+
+    // F. FFT OF GREEN FLUX COMPONENTS
+    std::vector<Complex> flux_Gx_hat(total_cells);
+    std::vector<Complex> flux_Gy_hat(total_cells);
+
+    for (int i = 0; i < total_cells; ++i)
+        temp_c[i] = flux_Gx[i];
+
+    fft2(temp_c, flux_Gx_hat, grid);
+
+    for (int i = 0; i < total_cells; ++i)
+        temp_c[i] = flux_Gy[i];
+
+    fft2(temp_c, flux_Gy_hat, grid);
+
+    // G. GREEN EVOLUTION: DIVERGENCE OF THE FLUX
+    #pragma omp parallel for
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+
+            int index = idx(i, j, N);
+
+            double kx = grid.kx[j];
+            double ky = grid.ky[i];
+
+            dG_hat[index] =
+                Complex(0.0, kx) * flux_Gx_hat[index]
+                + Complex(0.0, ky) * flux_Gy_hat[index];
+        }
+    }
+
+    // H. RED EVOLUTION
+    double D_r =
+        p.D_T + (p.v * p.v) / (2.0 * p.D_R);
+
+    double kappa_r =
+        (p.v * p.v * p.D_T) / (2.0 * p.D_R);
+
+    for (int i = 0; i < total_cells; ++i) {
+
         double k2 = grid.K2[i];
         double k4 = grid.K4[i];
-        // Red evolution
-        dr_hat[i] = -D_r * k2 * r_hat[i] + kappa_r * k4 * r_hat[i];
-        // Green evolution
-        dg_hat[i] = -p.D_T * k2 * g_hat[i] + 0.5 * p.v * p.v * Q_g_hat[i] - J_rxn_hat[i];
-        // Green-plus evolution
-        dgp_hat[i] = -p.D_T * k2 * gp_hat[i] + 0.5 * p.v * p.v * Q_gp_hat[i] + J_rxn_hat[i];
+
+        dr_hat[i] =
+            -D_r * k2 * r_hat[i]
+            + kappa_r * k4 * r_hat[i];
     }
 }
 
 // ============================================================
 // 4. RUNGE-KUTTA 4 TIME INTEGRATOR AND BINARY DATA EXPORT
 // ============================================================
-inline void run_simulation(double dt_sim, double t_final, int save_every,
-                           Fields2D& fields, double beta, const Grid2D& grid) 
-{
+inline void run_simulation(
+    double dt_sim,
+    double t_final,
+    int save_every,
+    Fields2D& fields,
+    double beta,
+    const Grid2D& grid
+) {
+
     SimParams p;
     p.beta = beta;
     p.update_gamma();
@@ -347,119 +431,220 @@ inline void run_simulation(double dt_sim, double t_final, int save_every,
     int total_cells = grid.N * grid.N;
     int n_steps = static_cast<int>(t_final / dt_sim);
 
-    std::filesystem::create_directories("output");
-    std::ofstream fg("output/history_g.bin", std::ios::binary);
-    std::ofstream fgp("output/history_gp.bin", std::ios::binary);
-    std::ofstream fr("output/history_r.bin", std::ios::binary);
-    std::ofstream ft("output/history_t.bin", std::ios::binary);
+    // ========================================================
+    // A. OUTPUT FILES
+    // ========================================================
 
-    std::vector<Complex> g = fields.g_hat, gp = fields.gp_hat, r = fields.r_hat;
-    std::vector<Complex> k1_g(total_cells), k1_gp(total_cells), k1_r(total_cells);
-    std::vector<Complex> k2_g(total_cells), k2_gp(total_cells), k2_r(total_cells);
-    std::vector<Complex> k3_g(total_cells), k3_gp(total_cells), k3_r(total_cells);
-    std::vector<Complex> k4_g(total_cells), k4_gp(total_cells), k4_r(total_cells);
-    std::vector<Complex> tmp_g(total_cells), tmp_gp(total_cells), tmp_r(total_cells);
+    std::filesystem::create_directories("output");
+
+    std::ofstream fG(
+        "output/history_G.bin",
+        std::ios::binary
+    );
+
+    std::ofstream fr(
+        "output/history_r.bin",
+        std::ios::binary
+    );
+
+    std::ofstream ft(
+        "output/history_t.bin",
+        std::ios::binary
+    );
+
+
+    // ========================================================
+    // B. INITIAL CONDITIONS IN FOURIER SPACE
+    // ========================================================
+
+    std::vector<Complex> G = fields.G_hat;
+    std::vector<Complex> r = fields.r_hat;
+
+
+    // ========================================================
+    // C. RK4 WORKING ARRAYS
+    // ========================================================
+
+    std::vector<Complex> k1_G(total_cells), k1_r(total_cells);
+    std::vector<Complex> k2_G(total_cells), k2_r(total_cells);
+    std::vector<Complex> k3_G(total_cells), k3_r(total_cells);
+    std::vector<Complex> k4_G(total_cells), k4_r(total_cells);
+
+    std::vector<Complex> tmp_G(total_cells), tmp_r(total_cells);
+
 
     int n_saved = 0;
 
+
+    // ========================================================
+    // D. SAVE FRAME FUNCTION
+    // ========================================================
+
     auto save_frame = [&](double t) {
+
         std::vector<Complex> temp_real(total_cells);
         std::vector<double> real_out(total_cells);
 
-        ifft2(g, temp_real, grid);
-        for (int i = 0; i < total_cells; ++i) real_out[i] = temp_real[i].real();
-        fg.write(reinterpret_cast<const char*>(real_out.data()), total_cells * sizeof(double));
+        // Save G
+        ifft2(G, temp_real, grid);
 
-        ifft2(gp, temp_real, grid);
-        for (int i = 0; i < total_cells; ++i) real_out[i] = temp_real[i].real();
-        fgp.write(reinterpret_cast<const char*>(real_out.data()), total_cells * sizeof(double));
+        for (int i = 0; i < total_cells; ++i)
+            real_out[i] = temp_real[i].real();
 
+        fG.write(
+            reinterpret_cast<const char*>(real_out.data()),
+            total_cells * sizeof(double)
+        );
+
+        // Save r
         ifft2(r, temp_real, grid);
-        for (int i = 0; i < total_cells; ++i) real_out[i] = temp_real[i].real();
-        fr.write(reinterpret_cast<const char*>(real_out.data()), total_cells * sizeof(double));
 
-        ft.write(reinterpret_cast<const char*>(&t), sizeof(double));
+        for (int i = 0; i < total_cells; ++i)
+            real_out[i] = temp_real[i].real();
+
+        fr.write(
+            reinterpret_cast<const char*>(real_out.data()),
+            total_cells * sizeof(double)
+        );
+
+        // Save time
+        ft.write(
+            reinterpret_cast<const char*>(&t),
+            sizeof(double)
+        );
+
         n_saved++;
     };
 
-    // Save initial state (t = 0 min)
+
+    // Save initial state
     save_frame(0.0);
+
+
+    // ========================================================
+    // E. TIME INTEGRATION: RK4
+    // ========================================================
 
     auto start_time = std::chrono::high_resolution_clock::now();
 
     for (int step = 1; step <= n_steps; ++step) {
-        // Step k1
-        compute_rhs(g, gp, r, k1_g, k1_gp, k1_r, grid, p);
 
-        // Step k2
+        // k1
+        compute_rhs(
+            G, r,
+            k1_G, k1_r,
+            grid, p
+        );
+
+        // k2
+        #pragma omp parallel for
         for (int i = 0; i < total_cells; ++i) {
-            tmp_g[i] = g[i] + 0.5 * dt_sim * k1_g[i];
-            tmp_gp[i] = gp[i] + 0.5 * dt_sim * k1_gp[i];
+
+            tmp_G[i] = G[i] + 0.5 * dt_sim * k1_G[i];
             tmp_r[i] = r[i] + 0.5 * dt_sim * k1_r[i];
         }
-        compute_rhs(tmp_g, tmp_gp, tmp_r, k2_g, k2_gp, k2_r, grid, p);
 
-        // Step k3
+        compute_rhs(
+            tmp_G, tmp_r,
+            k2_G, k2_r,
+            grid, p
+        );
+
+        // k3
+        #pragma omp parallel for
         for (int i = 0; i < total_cells; ++i) {
-            tmp_g[i] = g[i] + 0.5 * dt_sim * k2_g[i];
-            tmp_gp[i] = gp[i] + 0.5 * dt_sim * k2_gp[i];
+
+            tmp_G[i] = G[i] + 0.5 * dt_sim * k2_G[i];
             tmp_r[i] = r[i] + 0.5 * dt_sim * k2_r[i];
         }
-        compute_rhs(tmp_g, tmp_gp, tmp_r, k3_g, k3_gp, k3_r, grid, p);
 
-        // Step k4
+        compute_rhs(
+            tmp_G, tmp_r,
+            k3_G, k3_r,
+            grid, p
+        );
+
+        // k4
+        #pragma omp parallel for
         for (int i = 0; i < total_cells; ++i) {
-            tmp_g[i] = g[i] + dt_sim * k3_g[i];
-            tmp_gp[i] = gp[i] + dt_sim * k3_gp[i];
+
+            tmp_G[i] = G[i] + dt_sim * k3_G[i];
             tmp_r[i] = r[i] + dt_sim * k3_r[i];
         }
-        compute_rhs(tmp_g, tmp_gp, tmp_r, k4_g, k4_gp, k4_r, grid, p);
 
-        // RK4 State Update
+        compute_rhs(
+            tmp_G, tmp_r,
+            k4_G, k4_r,
+            grid, p
+        );
+
+        // RK4 STATE UPDATE
+        #pragma omp parallel for
         for (int i = 0; i < total_cells; ++i) {
-            g[i] += (dt_sim / 6.0) * (k1_g[i] + 2.0 * k2_g[i] + 2.0 * k3_g[i] + k4_g[i]);
-            gp[i] += (dt_sim / 6.0) * (k1_gp[i] + 2.0 * k2_gp[i] + 2.0 * k3_gp[i] + k4_gp[i]);
-            r[i] += (dt_sim / 6.0) * (k1_r[i] + 2.0 * k2_r[i] + 2.0 * k3_r[i] + k4_r[i]);
+
+            G[i] += (dt_sim / 6.0) *
+                (k1_G[i] + 2.0 * k2_G[i]
+                 + 2.0 * k3_G[i] + k4_G[i]);
+
+            r[i] += (dt_sim / 6.0) *
+                (k1_r[i] + 2.0 * k2_r[i]
+                 + 2.0 * k3_r[i] + k4_r[i]);
         }
 
+        // SAVE DATA
         if (step % save_every == 0 || step == n_steps) {
             save_frame(step * dt_sim);
         }
 
-        // Progress bar
-        int progress = static_cast<int>(100.0 * step / n_steps);
+        // PROGRESS BAR
+        int progress = static_cast<int>(
+            100.0 * step / n_steps
+        );
 
-        if (step % std::max(1, n_steps / 100) == 0 || step == n_steps) {
+        if (step % std::max(1, n_steps / 100) == 0
+            || step == n_steps) {
+
             const int bar_width = 40;
             int filled = bar_width * progress / 100;
 
             std::cout << "\r[";
+
             for (int i = 0; i < bar_width; ++i) {
                 std::cout << (i < filled ? '=' : ' ');
             }
 
             std::cout << "] "
-                    << std::setw(3) << progress << "%"
-                    << " (" << step << "/" << n_steps << ")"
-                    << std::flush;
+                      << std::setw(3) << progress << "%"
+                      << " (" << step << "/" << n_steps << ")"
+                      << std::flush;
         }
     }
 
+    // F. EXECUTION TIME
     auto end_time = std::chrono::high_resolution_clock::now();
 
-    double elapsed_seconds = std::chrono::duration<double>(end_time - start_time).count();
+    double elapsed_seconds =
+        std::chrono::duration<double>(
+            end_time - start_time
+        ).count();
 
     std::cout << "\nExecution time: "
-            << elapsed_seconds << " seconds ("
-            << elapsed_seconds / 60.0 << " minutes)"
-            << std::endl;
+              << elapsed_seconds << " seconds ("
+              << elapsed_seconds / 60.0 << " minutes)"
+              << std::endl;
 
-    // Export metadata text file for Python reader
+    // G. METADATA
     std::ofstream fmeta("output/metadata.txt");
-    fmeta << grid.N << "\n" << grid.L << "\n" << n_saved << "\n" << beta << "\n";
+
+    fmeta << grid.N << "\n"
+          << grid.L << "\n"
+          << n_saved << "\n"
+          << beta << "\n";
+
     fmeta.close();
 
-    std::cout << "Simulation completed successfully. Frames saved: " << n_saved << std::endl;
+    std::cout << "Simulation completed successfully. "
+              << "Frames saved: " << n_saved << std::endl;
 }
 
 #endif

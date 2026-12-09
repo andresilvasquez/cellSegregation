@@ -14,12 +14,8 @@ with open(output_dir + "metadata.txt", "r") as f:
     n_snaps = int(f.readline().strip())
     beta = float(f.readline().strip())
 
-history_g = np.fromfile(
-    output_dir + "history_g.bin", dtype=np.float64
-).reshape(n_snaps, N, N)
-
-history_gp = np.fromfile(
-    output_dir + "history_gp.bin", dtype=np.float64
+history_G = np.fromfile(
+    output_dir + "history_G.bin", dtype=np.float64
 ).reshape(n_snaps, N, N)
 
 history_r = np.fromfile(
@@ -30,7 +26,6 @@ history_t = np.fromfile(
     output_dir + "history_t.bin", dtype=np.float64
 )
 
-history_G = history_g + history_gp
 history_total = history_r + history_G
 
 # Mean densities from the initial condition
