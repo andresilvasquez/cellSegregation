@@ -33,7 +33,8 @@ struct SimParams {
     double D_sim = 3.6e5;                                // Simulation diffusion factor
     double tau_p = 0.002;                                // Persistence time scale
     double D_R_plus = 0.0;                               // Active state persistence
-    double beta = 2.15;                                  // Cooperativity exponent
+    double beta = 2.14;                                  // Cooperativity exponent
+    double k_rep = 2.4;                                // Steric repulsion coefficient  
     double D_T = (v * sigma) / Pe;                  // Translational diffusion [μm²/min]
     double D_R = (D_sim * D_T) / (sigma * sigma);        // Rotational diffusion [1/min]
     double dt_phys = (sigma * sigma) / D_T;              // Physical time scale [min]
@@ -317,13 +318,13 @@ inline void compute_rhs(
     #pragma omp parallel for
     for (int i = 0; i < total_cells; ++i) {
 
-        double r_beta = std::pow(r[i], p.beta);
-        double r_beta_minus_1 = std::pow(r[i], p.beta - 1.0);
+        double r_beta = std::pow(r[i], p.beta); // rho_r^beta
+        double r_beta_minus_1 = std::pow(r[i], p.beta - 1.0); // rho_r^(beta - 1)
 
         // alpha + gamma * rho_r^beta
         double denominator = p.alpha + p.gamma * r_beta;
 
-        // Delta_0
+        // Delta_0 = D_R * D_R_plus + D_R * alpha + D_R_plus * gamma * rho_r^beta
         double delta_0 = p.D_R * p.D_R_plus + p.D_R * p.alpha + p.D_R_plus * p.gamma * r_beta;
 
         if (denominator <= 0.0 || delta_0 <= 0.0) {
@@ -332,14 +333,14 @@ inline void compute_rhs(
             );
         }
 
-        // D_G
+        // D_G = D_T + (v^2 / (2 * Delta_0)) * ( (D_R_plus * alpha + D_R * gamma * rho_r^beta) / denominator + denominator )
         D_G[i] = p.D_T + (p.v * p.v / (2.0 * delta_0)) * ( (p.D_R_plus * p.alpha + p.D_R * p.gamma * r_beta) / denominator + denominator );
 
-        // kappa_G
+        // kappa_G = v^2 * D_T / (2 * Delta_0)
         kappa_G[i] = (p.v * p.v * p.D_T) / (2.0 * delta_0);
 
-        // A
-        A[i] = ((p.D_R - p.D_R_plus) * p.alpha * p.beta * p.gamma * G[i] * r_beta_minus_1) / (denominator * denominator);
+        // A = (v^2 / (2 * Delta_0)) * ( (D_R - D_R_plus) * alpha * beta * gamma * rho_r^(beta - 1) ) / denominator^2
+        A[i] = (p.v*p.v/(2.0*delta_0)) * ((p.D_R-p.D_R_plus)*p.alpha*p.beta*p.gamma*G[i] *r_beta_minus_1)/(denominator*denominator);
     }
 
     // E. CONSTRUCT GREEN FLUX IN REAL SPACE
@@ -351,17 +352,22 @@ inline void compute_rhs(
 
         // F_G = D_G * grad(G)
         //       - kappa_G * grad(laplacian(G))
-        //       + A * grad(r)
+        //       + A * grad(r) + k_rep * G * (grad(G) + grad(r))
+
+        double grad_total_x = grad_Gx[i] + grad_rx[i];
+        double grad_total_y = grad_Gy[i] + grad_ry[i];
 
         flux_Gx[i] =
             D_G[i] * grad_Gx[i]
             - kappa_G[i] * grad_lapGx[i]
-            + A[i] * grad_rx[i];
+            + A[i] * grad_rx[i]
+            + p.k_rep * G[i] * grad_total_x;
 
         flux_Gy[i] =
             D_G[i] * grad_Gy[i]
             - kappa_G[i] * grad_lapGy[i]
-            + A[i] * grad_ry[i];
+            + A[i] * grad_ry[i]
+            + p.k_rep * G[i] * grad_total_y;
     }
 
     // F. FFT OF GREEN FLUX COMPONENTS
@@ -401,14 +407,58 @@ inline void compute_rhs(
     double kappa_r =
         (p.v * p.v * p.D_T) / (2.0 * p.D_R);
 
+
+    // Construct red steric flux in real space
+    std::vector<double> flux_rx(total_cells);
+    std::vector<double> flux_ry(total_cells);
+
+    #pragma omp parallel for
     for (int i = 0; i < total_cells; ++i) {
 
-        double k2 = grid.K2[i];
-        double k4 = grid.K4[i];
+        double grad_total_x = grad_Gx[i] + grad_rx[i];
+        double grad_total_y = grad_Gy[i] + grad_ry[i];
 
-        dr_hat[i] =
-            -D_r * k2 * r_hat[i]
-            + kappa_r * k4 * r_hat[i];
+        flux_rx[i] = p.k_rep * r[i] * grad_total_x;
+        flux_ry[i] = p.k_rep * r[i] * grad_total_y;
+    }
+
+    // FFT of red flux components
+    std::vector<Complex> flux_rx_hat(total_cells);
+    std::vector<Complex> flux_ry_hat(total_cells);
+
+    for (int i = 0; i < total_cells; ++i)
+        temp_c[i] = flux_rx[i];
+
+    fft2(temp_c, flux_rx_hat, grid);
+
+    for (int i = 0; i < total_cells; ++i)
+        temp_c[i] = flux_ry[i];
+
+    fft2(temp_c, flux_ry_hat, grid);
+
+
+    // Red evolution: linear contribution + steric flux divergence
+    #pragma omp parallel for
+    for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+
+            int index = idx(i, j, N);
+
+            double kx = grid.kx[j];
+            double ky = grid.ky[i];
+
+            double k2 = grid.K2[index];
+            double k4 = grid.K4[index];
+
+            Complex div_rep =
+                Complex(0.0, kx) * flux_rx_hat[index]
+                + Complex(0.0, ky) * flux_ry_hat[index];
+
+            dr_hat[index] =
+                -D_r * k2 * r_hat[index]
+                + kappa_r * k4 * r_hat[index]
+                + div_rep;
+        }
     }
 }
 

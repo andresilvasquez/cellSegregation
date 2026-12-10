@@ -3,7 +3,7 @@ from matplotlib.animation import FuncAnimation
 import numpy as np
 
 # 1. Leer metadatos del archivo de texto
-output_dir = 'output/'
+output_dir = 'output_1_equation/'
 
 with open(output_dir + 'metadata.txt', 'r') as f:
     N = int(f.readline().strip())
@@ -33,33 +33,39 @@ title_text = ax.set_title('', fontsize=11, fontweight='bold')
 ax.set_xlabel('x (μm)')
 ax.set_ylabel('y (μm)')
 
+
 def update(frame):
-  t_val = history_t[frame]
-  rG = history_G[frame]
-  rr = history_r[frame]
+    t_val = history_t[frame]
+    rG = history_G[frame]
+    rr = history_r[frame]
 
-  delta_r_rel = (rr - rho0) / rho0 * 100.0 if rho0 > 0 else rr
-  delta_G_rel = (rG - rho0) / rho0 * 100.0 if rho0 > 0 else rG
-  
-  #r_norm = np.clip(delta_r_rel / 5.0, 0.0, 1.0)
-  #g_norm = np.clip(delta_G_rel / 5.0, 0.0, 1.0)
-  #'''
-  r_norm = (delta_r_rel - delta_r_rel.min()) / (
-      delta_r_rel.max() - delta_r_rel.min() + 1e-12
-  )
-  g_norm = (delta_G_rel - delta_G_rel.min()) / (
-      delta_G_rel.max() - delta_G_rel.min() + 1e-12
-  )
-  #'''
-  rgb_map = np.zeros((N, N, 3))
-  rgb_map[:, :, 0] = r_norm
-  rgb_map[:, :, 1] = g_norm
+    # Local composition contrast
+    total = rG + rr
+    contrast = np.zeros_like(total)
 
-  im.set_array(rgb_map)
-  title_text.set_text(
-      f'C++ Sim: t = {t_val:.1f} min | Sorting Bicolor (β = {beta})'
-  )
-  return [im, title_text]
+    mask = total > 1e-12
+    contrast[mask] = (rG[mask] - rr[mask]) / total[mask]
+
+    # RGB representation
+    rgb_map = np.zeros((N, N, 3))
+
+    # Green dominance
+    green_mask = contrast > 0
+    rgb_map[:, :, 1] = np.clip(contrast, 0.0, 1.0)
+
+    # Red dominance
+    red_mask = contrast < 0
+    rgb_map[:, :, 0] = np.clip(-contrast, 0.0, 1.0)
+
+    im.set_array(rgb_map)
+
+    title_text.set_text(
+        f'C++ Sim: t = {t_val:.1f} min | '
+        f'Composition contrast (β = {beta})'
+    )
+
+    return [im, title_text]
+
 
 anim = FuncAnimation(
     fig, update, frames=n_snaps, interval=150, blit=True

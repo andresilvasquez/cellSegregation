@@ -10,12 +10,15 @@ int main() {
     double phi_G = 0.20;
     double phi_r = 0.20;
 
-    double beta = 2.15;
+    double beta = 2.14;
 
     // Time integration settings
-    double dt_sim = 0.1;
-    double t_final = 500.0;
+    double dt_sim = 0.01;
+    double t_final = 50.0;
     int save_every = 50;
+
+    std::cout << "Starting simulation with parameters:" << std::endl;
+    std::cout << "phi_G = " << phi_G << ", phi_r = " << phi_r << ", beta = " << beta << ", dt = " << dt_sim << ", t_final = " << t_final << std::endl;
 
     // Initialize FFTW with threading support
     if (!fftw_init_threads()) {
